@@ -485,6 +485,69 @@
     text-align: center;
   }
 
+  /* ---------- 今日の曲の解説画面（ホームで指を左→右に動かすと、左から出てくる） ---------- */
+  #music-screen{
+    position: absolute;
+    inset: 0;
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    background: #12241d;
+    transform: translateX(-100%);
+    transition: transform 0.3s cubic-bezier(.22,.9,.4,1);
+  }
+  #music-screen.show{ transform: translateX(0); }
+  #music-screen-header{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+    padding: calc(var(--safe-t) + 16px) calc(var(--safe-r) + 16px) 12px calc(var(--safe-l) + 20px);
+  }
+  #music-screen-header h2{ margin: 0; font-size: 15px; font-weight: 700; }
+  #music-close-btn{
+    width: 30px;
+    height: 30px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    border: none;
+    background: rgba(255,255,255,0.12);
+    color: #fff;
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  #music-notes{
+    flex: 1;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 8px calc(var(--safe-r) + 22px) calc(var(--safe-b) + 28px) calc(var(--safe-l) + 22px);
+  }
+  #music-notes .mn-title{ margin: 6px 0 6px; font-size: 22px; font-weight: 700; line-height: 1.35; }
+  #music-notes .mn-meta{ font-size: 12.5px; opacity: 0.75; line-height: 1.6; }
+  #music-notes .mn-sway{
+    display: inline-block;
+    margin-top: 10px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: rgba(148,201,76,0.18);
+    color: #cfe9a6;
+    font-size: 11.5px;
+  }
+  #music-notes .mn-body{ margin-top: 18px; }
+  #music-notes .mn-body p{ margin: 0 0 14px; font-size: 14px; line-height: 1.85; opacity: 0.92; }
+  #music-notes .mn-empty{ margin-top: 30px; font-size: 13px; opacity: 0.7; line-height: 1.8; }
+  #music-play-btn{
+    margin-top: 8px;
+    padding: 10px 18px;
+    border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.35);
+    background: rgba(255,255,255,0.1);
+    color: #fff;
+    font-size: 13px;
+    cursor: pointer;
+  }
+
   /* ---------- 写真管理画面（ホームから左スワイプで開く） ---------- */
   #photo-screen{
     position: absolute;
@@ -913,6 +976,15 @@
     <div class="handle"></div>
     <h3>ふたりのログ</h3>
     <div id="history-list"></div>
+  </div>
+
+  <!-- 今日の曲の解説画面（ホームで指を左→右に動かすと開く） -->
+  <div id="music-screen" aria-hidden="true">
+    <div id="music-screen-header">
+      <h2>今日の1曲</h2>
+      <button id="music-close-btn" type="button" aria-label="閉じる">✕</button>
+    </div>
+    <div id="music-notes"></div>
   </div>
 
   <!-- 写真管理画面（ホームから左スワイプで開く） -->
@@ -1548,8 +1620,27 @@ async function prepareTodayTrack(){
 
   const { data: signed, error } = await supabase.storage.from(MUSIC_BUCKET).createSignedUrl(name, MUSIC_URL_TTL_SEC);
   if(error || !signed) throw error || new Error("signed url");
-  music.track = { name, ...parseTrackName(name), url: signed.signedUrl, signedAt: Date.now(), ld: todayLd };
-  return music.track;
+  const track = { name, ...parseTrackName(name), url: signed.signedUrl, signedAt: Date.now(), ld: todayLd, note: null };
+  track.note = await fetchMusicNote(name);
+  if(track.note && track.note.title) track.title = track.note.title; // 解説があれば表示名もそちらを使う
+  music.track = track;
+  return track;
+}
+
+// 曲の解説（music_notes テーブル）。無い・取れないときは null（再生には影響させない）
+async function fetchMusicNote(fileName){
+  try {
+    const { data, error } = await supabase
+      .from("music_notes")
+      .select("title, composer, era, body")
+      .eq("file_name", fileName)
+      .maybeSingle();
+    if(error) throw error;
+    return data || null;
+  } catch(e){
+    console.error(e);
+    return null;
+  }
 }
 
 // ♪アイコンの表示を最新に。取れなければ非表示にするだけで、画面は止めない
@@ -1625,6 +1716,7 @@ function startMusic(){
   music.titleEl.textContent = t.title;
   music.btn.classList.remove("show");
   music.now.classList.add("show");
+  updateMusicPlayBtn();
 
   const p = audio.play();
   if(p && p.catch){
@@ -1693,7 +1785,61 @@ function finishMusic(){
   music.now.classList.remove("show");
   music.titleEl.textContent = "";
   if(music.track) music.btn.classList.add("show");
+  updateMusicPlayBtn();
   setBobPeriod(BOB_BASE_SEC, 1500);
+}
+
+// ---------- 今日の曲の解説画面 ----------
+const musicScreen = {
+  root: document.getElementById("music-screen"),
+  notes: document.getElementById("music-notes"),
+  closeBtn: document.getElementById("music-close-btn"),
+};
+
+function isMusicScreenOpen(){ return musicScreen.root.classList.contains("show"); }
+
+async function openMusicScreen(){
+  musicScreen.root.classList.add("show");
+  musicScreen.root.setAttribute("aria-hidden", "false");
+  renderMusicNotes();
+  if(!music.track || music.track.ld !== getLocalDate()){
+    musicScreen.notes.innerHTML = '<div class="mn-empty">読み込み中…</div>';
+    await refreshMusic();
+    renderMusicNotes();
+  }
+}
+function closeMusicScreen(){
+  musicScreen.root.classList.remove("show");
+  musicScreen.root.setAttribute("aria-hidden", "true");
+}
+musicScreen.closeBtn.addEventListener("click", closeMusicScreen);
+
+function renderMusicNotes(){
+  const t = music.track;
+  if(!t){
+    musicScreen.notes.innerHTML = '<div class="mn-empty">今日の曲はまだありません。</div>';
+    return;
+  }
+  const n = t.note;
+  const period = bobPeriodForBpm(t.bpm);
+  const meta = n ? [n.composer, n.era].filter(Boolean).map(escapeHtml).join("<br>") : "";
+  const paragraphs = n && n.body
+    ? n.body.split(/\n+/).map(s => s.trim()).filter(Boolean).map(s => `<p>${escapeHtml(s)}</p>`).join("")
+    : '<p class="mn-empty">この曲の解説はまだありません。</p>';
+  musicScreen.notes.innerHTML =
+    `<div class="mn-title">${escapeHtml(t.title)}</div>` +
+    (meta ? `<div class="mn-meta">${meta}</div>` : "") +
+    (period ? `<div class="mn-sway">マリモの揺れ：${period.toFixed(1)}秒で1往復（${t.bpm} BPM）</div>` : "") +
+    `<div class="mn-body">${paragraphs}</div>` +
+    `<button id="music-play-btn" type="button"></button>`;
+  const btn = document.getElementById("music-play-btn");
+  btn.addEventListener("click", () => { if(music.playing) stopMusic(); else startMusic(); });
+  updateMusicPlayBtn();
+}
+
+function updateMusicPlayBtn(){
+  const btn = document.getElementById("music-play-btn");
+  if(btn) btn.textContent = music.playing ? "■ 止める" : "▶ この曲を聴く";
 }
 
 // 1拍 = 60/BPM 秒。2拍で1往復を基本に、それだと速すぎる（1.5秒未満）なら4拍で1往復にする
@@ -1950,10 +2096,15 @@ let selectedNames = new Set();
     if(Math.abs(dx) < Math.abs(dy) * AXIS_RATIO) return; // 斜め・縦方向優位なら無視（上スワイプのログ履歴と分離）
 
     const photoOpen = el.photoScreen.classList.contains("show");
-    if(dx < 0 && !photoOpen && !anyOtherSheetOpen()){
-      openPhotoScreen(); // 左スワイプ → 開く
+    const musicOpen = isMusicScreenOpen();
+    if(musicOpen){
+      if(dx < 0) closeMusicScreen(); // 解説画面は、指を右→左で閉じる（左へ戻っていく）
+    } else if(dx < 0 && !photoOpen && !anyOtherSheetOpen()){
+      openPhotoScreen(); // 指を右→左 → 写真画面が右から出てくる
     } else if(dx > 0 && photoOpen && !selectionMode){
-      closePhotoScreen(); // 右スワイプ → 閉じる（選択モード中はドラッグ選択と競合するため無効）
+      closePhotoScreen(); // 指を左→右 → 写真画面を閉じる（選択モード中はドラッグ選択と競合するため無効）
+    } else if(dx > 0 && !photoOpen && !anyOtherSheetOpen()){
+      openMusicScreen(); // 指を左→右 → 今日の曲の解説が左から出てくる
     }
   }, { passive: true });
 })();
@@ -2553,8 +2704,8 @@ async function enterApp(session){
   const MARGIN = 8;
 
   // 指で触ったときに反応しない場所（ボタンや入力欄、ゲージ、ログ、シート類）
-  const IGNORE_TOUCH = "button, a, input, textarea, label, #gauge-row, #log-box, #comment-sheet, #history-sheet, #photo-screen, #trash-screen, #sheet-backdrop, #history-backdrop, #recollection-card";
-  const OVERLAYS = ["photo-screen", "trash-screen", "comment-sheet", "history-sheet"]
+  const IGNORE_TOUCH = "button, a, input, textarea, label, #gauge-row, #log-box, #comment-sheet, #history-sheet, #photo-screen, #trash-screen, #sheet-backdrop, #history-backdrop, #recollection-card, #music-screen";
+  const OVERLAYS = ["photo-screen", "trash-screen", "comment-sheet", "history-sheet", "music-screen"]
     .map(id => document.getElementById(id)).filter(Boolean);
 
   const rand = (a, b) => a + Math.random() * (b - a);
