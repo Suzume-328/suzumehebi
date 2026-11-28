@@ -295,6 +295,66 @@
   }
   #recollection-card .label{ opacity: 0.75; margin-right: 2px; }
 
+  /* ---------- 今日の1曲（♪） ---------- */
+  /* 右上の隅に常設する控えめなアイコン。音源が取れない間は出さない */
+  #music-btn{
+    position: absolute;
+    top: calc(var(--safe-t) + 12px);
+    right: calc(var(--safe-r) + 12px);
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    border: 1px solid rgba(255,255,255,0.35);
+    background: rgba(255,255,255,0.14);
+    color: #fff;
+    font-size: 14px;
+    line-height: 1;
+    text-shadow: 0 1px 4px rgba(0,0,0,0.6);
+    cursor: pointer;
+    opacity: 0.85;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #music-btn.show{ display: flex; }
+  /* 再生中の「♪ 曲名 [止める]」。タイトルの下に中央寄せで出し、タイトルとは重ねない */
+  #music-now{
+    position: relative;
+    display: none;
+    align-items: center;
+    gap: 8px;
+    width: fit-content;
+    max-width: 82%;
+    margin: 8px auto 0;
+    padding: 4px 5px 4px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.3);
+    background: rgba(0,0,0,0.22);
+    color: #fff;
+    font: inherit;
+    font-size: 12px;
+    text-shadow: 0 1px 4px rgba(0,0,0,0.6);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #music-now.show{ display: flex; animation: music-now-in 0.5s ease; }
+  @keyframes music-now-in{ from{ opacity: 0; } to{ opacity: 1; } }
+  #music-now .title{
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  #music-now .stop{
+    flex: none;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.45);
+    font-size: 11px;
+  }
+
   #water-btn{
     width: 100%;
     padding: 15px 0;
@@ -806,6 +866,10 @@
       <div class="main">一緒に育てて <strong id="day-count">128</strong>日目</div>
       <div class="sub"><span id="marimo-color">みどり</span> <span id="marimo-size">42</span>mm</div>
     </div>
+    <button id="music-now" type="button" aria-label="音楽を止める">
+      <span aria-hidden="true">♪</span><span class="title" id="music-title"></span><span class="stop">止める</span>
+    </button>
+    <button id="music-btn" type="button" aria-label="今日の1曲を再生">♪</button>
   </div>
 
   <!-- 下部UI -->
@@ -918,6 +982,13 @@ const ACTOR_NAME = { yamato: "ヤマト", sakura: "さくら" };
 const PHOTO_BUCKET = "photos"; // yamato/ と sakura/ フォルダを持つ非公開バケット
 const DEFAULT_BG_URL = "https://picsum.photos/seed/marimo-lake/900/1600"; // 取得失敗時のフォールバック
 const MAX_UPLOAD_LONG_SIDE = 1200; // アップロード時のリサイズ先（長辺px）
+
+// 今日の1曲（Supabase Storage）
+const MUSIC_BUCKET = "music";       // 「01_別れの曲_72.mp3」形式（連番_曲名_BPM）のファイルを置く非公開バケット
+const MUSIC_VOLUME = 0.5;           // フェードイン後の音量
+const MUSIC_FADE_IN_SEC = 2;        // 0 → MUSIC_VOLUME にかける秒数
+const MUSIC_URL_TTL_SEC = 60 * 60;  // 署名付きURLの有効期間
+const BOB_BASE_SEC = 4;             // CSSの marimo-bob の元の周期（秒）
 
 // コメント入力のプレースホルダー（日替わり）
 const COMMENT_PLACEHOLDERS = [
@@ -1423,6 +1494,242 @@ function applyTintFromPhoto(imgEl){
   el.bgPhoto.addEventListener("load", run);
   if(el.bgPhoto.complete && el.bgPhoto.naturalWidth > 0) run(); // 既に読み込み済みなら即実行
 })();
+
+// ---------- 今日の1曲（♪） ----------
+// ・選曲は写真と同じく local_date を種にした決定的な選択なので、二人とも同じ日は同じ曲になる
+// ・水やりとは完全に独立（water() からは呼ばない／ここからも水やり関連には触れない）
+// ・再生中だけ、マリモの上下ゆらゆら（CSSの marimo-bob）の周期を曲のBPMに合わせる。
+//   SVGの中身には触れず、#marimo-float に付いているCSSアニメーションの再生速度（＝周期）だけを変える
+const music = {
+  btn: document.getElementById("music-btn"),
+  now: document.getElementById("music-now"),
+  titleEl: document.getElementById("music-title"),
+  names: null,      // バケット内の曲ファイル名（名前順）
+  listedOn: null,   // names を取得した local_date
+  track: null,      // { name, title, bpm, url, signedAt, ld }
+  audio: null,
+  ctx: null,
+  gain: null,
+  playing: false,
+  volumeRaf: 0,
+};
+
+// "01_別れの曲_72.mp3" → { title: "別れの曲", bpm: 72 }。BPMが読めなければ bpm: null
+function parseTrackName(name){
+  const base = name.replace(/\.[^.]+$/, "");
+  const bpmMatch = base.match(/_(\d+(?:\.\d+)?)$/);
+  const bpm = bpmMatch ? parseFloat(bpmMatch[1]) : null;
+  const title = base.replace(/^\d+_/, "").replace(/_(\d+(?:\.\d+)?)$/, "") || base;
+  return { title, bpm: bpm > 0 ? bpm : null };
+}
+
+async function listMusicNames(){
+  const { data: list, error } = await supabase.storage.from(MUSIC_BUCKET).list("", { limit: 1000 });
+  if(error) throw error;
+  return (list || [])
+    .map(f => f.name)
+    .filter(n => /\.(mp3|m4a|aac|ogg|wav)$/i.test(n))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)); // 二人の端末で並びを揃える
+}
+
+// 今日の曲を決めて署名付きURLまで用意する。曲が無い／取れないときは null
+async function prepareTodayTrack(){
+  const todayLd = getLocalDate();
+  if(!music.names || music.listedOn !== todayLd){
+    music.names = await listMusicNames();
+    music.listedOn = todayLd;
+  }
+  if(music.names.length === 0) return null;
+
+  const name = music.names[seededIndex("music:" + todayLd, music.names.length)];
+  const t = music.track;
+  const fresh = t && t.name === name && t.ld === todayLd && (Date.now() - t.signedAt) < (MUSIC_URL_TTL_SEC - 10 * 60) * 1000;
+  if(fresh) return t;
+
+  const { data: signed, error } = await supabase.storage.from(MUSIC_BUCKET).createSignedUrl(name, MUSIC_URL_TTL_SEC);
+  if(error || !signed) throw error || new Error("signed url");
+  music.track = { name, ...parseTrackName(name), url: signed.signedUrl, signedAt: Date.now(), ld: todayLd };
+  return music.track;
+}
+
+// ♪アイコンの表示を最新に。取れなければ非表示にするだけで、画面は止めない
+async function refreshMusic(){
+  if(music.playing) return; // 再生中は今の曲・URLのまま
+  try {
+    const t = await prepareTodayTrack();
+    music.btn.classList.toggle("show", !!t);
+  } catch(e){
+    console.error(e);
+    music.track = null;
+    music.btn.classList.remove("show");
+  }
+}
+
+function setupMusic(){
+  if(music.setup) return refreshMusic();
+  music.setup = true;
+  music.btn.addEventListener("click", startMusic);
+  music.now.addEventListener("click", () => stopMusic());
+  // 日付の切り替わり（午前4時）や署名付きURLの期限切れに備えて、ときどき・画面に戻ったときに用意し直す
+  setInterval(refreshMusic, 10 * 60 * 1000);
+  document.addEventListener("visibilitychange", () => { if(!document.hidden) refreshMusic(); });
+  return refreshMusic();
+}
+
+function ensureAudio(){
+  if(music.audio) return music.audio;
+  const audio = new Audio();
+  audio.crossOrigin = "anonymous"; // Web Audio で音量を扱うため（Supabase Storage はCORS対応）
+  audio.preload = "none";
+  audio.loop = false;
+  audio.addEventListener("playing", onMusicPlaying);
+  audio.addEventListener("ended", () => finishMusic());
+  audio.addEventListener("error", () => {
+    if(!music.playing) return;
+    console.error("music load error", audio.error);
+    finishMusic();
+    music.track = null;
+    music.btn.classList.remove("show"); // 音源が取れない → ♪を引っ込める
+    refreshMusic(); // URLの期限切れだっただけなら、用意し直せた時点で♪が戻る
+  });
+
+  // iPhone の Safari は audio.volume を変えられないので、GainNode で音量を付ける（使えなければ volume で代用）
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if(AC){
+    try {
+      music.ctx = new AC();
+      music.gain = music.ctx.createGain();
+      music.gain.gain.value = 0;
+      music.ctx.createMediaElementSource(audio).connect(music.gain).connect(music.ctx.destination);
+    } catch(e){
+      console.error(e);
+      music.ctx = null; music.gain = null;
+    }
+  }
+  music.audio = audio;
+  return audio;
+}
+
+function startMusic(){
+  const t = music.track;
+  if(!t || music.playing) return;
+  if(t.ld !== getLocalDate()){ refreshMusic(); return; } // 日付をまたいだ直後は今日の曲を用意し直す
+
+  const audio = ensureAudio();
+  // タップの処理の中で同期的に resume / play しないと、iPhone では音が出ない
+  if(music.ctx && music.ctx.state !== "running") music.ctx.resume().catch(() => {});
+  setMusicVolume(0);
+  audio.src = t.url;
+  music.playing = true;
+
+  music.titleEl.textContent = t.title;
+  music.btn.classList.remove("show");
+  music.now.classList.add("show");
+
+  const p = audio.play();
+  if(p && p.catch){
+    p.catch(err => {
+      if(err && err.name === "AbortError") return; // すぐ止められた場合
+      console.error(err);
+      finishMusic();
+    });
+  }
+}
+
+// 実際に音が出始めてからフェードインと周期の同期を始める（読み込み待ちでフェードが消えないように）
+function onMusicPlaying(){
+  if(!music.playing) return;
+  fadeMusicVolume(MUSIC_VOLUME, MUSIC_FADE_IN_SEC);
+  const t = music.track;
+  const period = t ? bobPeriodForBpm(t.bpm) : null;
+  if(period) setBobPeriod(period, 1500);
+}
+
+function setMusicVolume(v){
+  cancelAnimationFrame(music.volumeRaf);
+  if(music.gain && music.ctx){
+    const g = music.gain.gain, now = music.ctx.currentTime;
+    g.cancelScheduledValues(now);
+    g.setValueAtTime(v, now);
+  }else if(music.audio){
+    music.audio.volume = v;
+  }
+}
+
+function fadeMusicVolume(to, sec){
+  if(music.gain && music.ctx){
+    const g = music.gain.gain, now = music.ctx.currentTime;
+    g.cancelScheduledValues(now);
+    g.setValueAtTime(0, now);
+    g.linearRampToValueAtTime(to, now + sec);
+    return;
+  }
+  const audio = music.audio, t0 = performance.now();
+  cancelAnimationFrame(music.volumeRaf);
+  const step = (now) => {
+    const k = Math.min(1, (now - t0) / (sec * 1000));
+    audio.volume = to * k;
+    if(k < 1 && music.playing) music.volumeRaf = requestAnimationFrame(step);
+  };
+  music.volumeRaf = requestAnimationFrame(step);
+}
+
+// タップで即停止
+function stopMusic(){
+  if(!music.playing) return;
+  const audio = music.audio;
+  setMusicVolume(0);
+  if(audio){
+    audio.pause();
+    audio.removeAttribute("src"); // 読み込みも止める
+    audio.load();
+  }
+  finishMusic();
+}
+
+// 停止・終了・失敗の共通の後片付け：表示を消し、ゆらゆらを元の4秒周期へ滑らかに戻す
+function finishMusic(){
+  music.playing = false;
+  music.now.classList.remove("show");
+  music.titleEl.textContent = "";
+  if(music.track) music.btn.classList.add("show");
+  setBobPeriod(BOB_BASE_SEC, 1500);
+}
+
+// 1拍 = 60/BPM 秒。2拍で1往復を基本に、それだと速すぎる（1.5秒未満）なら4拍で1往復にする
+function bobPeriodForBpm(bpm){
+  if(!(bpm > 0)) return null;
+  const beat = 60 / bpm;
+  const twoBeats = beat * 2;
+  return twoBeats >= 1.5 ? twoBeats : beat * 4;
+}
+
+// #marimo-float に付いている marimo-bob アニメーション（CSS）を取り出す
+function bobAnimation(){
+  const svg = el.marimoSvg;
+  if(!svg || !svg.getAnimations) return null;
+  return svg.getAnimations().find(a => a.animationName === "marimo-bob") || null;
+}
+
+// 周期を secPeriod 秒に滑らかに変える。再生速度（playbackRate）だけを動かすので、
+// 今の揺れの位置はそのままに、速さだけがだんだん変わる（途中で跳ばない）
+let bobRampRaf = 0;
+function setBobPeriod(secPeriod, rampMs){
+  const anim = bobAnimation();
+  if(!anim) return;
+  cancelAnimationFrame(bobRampRaf);
+  const from = anim.playbackRate || 1;
+  const to = BOB_BASE_SEC / secPeriod;
+  if(Math.abs(from - to) < 0.001) return;
+  const t0 = performance.now();
+  const step = (now) => {
+    const k = Math.min(1, (now - t0) / rampMs);
+    const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2; // ease-in-out
+    try { anim.playbackRate = from + (to - from) * e; } catch(_){ return; }
+    if(k < 1) bobRampRaf = requestAnimationFrame(step);
+  };
+  bobRampRaf = requestAnimationFrame(step);
+}
 
 // ---------- 画面全体を最新状態で描画 ----------
 async function loadAndRender(){
@@ -2180,6 +2487,7 @@ async function enterApp(session){
   ME = actor;
   el.loginScreen.classList.add("hide");
   el.app.classList.remove("hide");
+  setupMusic(); // 画面の描画を待たせないよう await しない（失敗しても♪が出ないだけ）
   await loadAndRender();
 }
 
