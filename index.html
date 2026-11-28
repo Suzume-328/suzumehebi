@@ -1642,7 +1642,7 @@ function onMusicPlaying(){
   fadeMusicVolume(MUSIC_VOLUME, MUSIC_FADE_IN_SEC);
   const t = music.track;
   const period = t ? bobPeriodForBpm(t.bpm) : null;
-  if(period) setBobPeriod(period, 1500);
+  if(period) syncBobToMusic(period, 1500);
 }
 
 function setMusicVolume(v){
@@ -1727,6 +1727,38 @@ function setBobPeriod(secPeriod, rampMs){
     const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2; // ease-in-out
     try { anim.playbackRate = from + (to - from) * e; } catch(_){ return; }
     if(k < 1) bobRampRaf = requestAnimationFrame(step);
+  };
+  bobRampRaf = requestAnimationFrame(step);
+}
+
+// 再生中ずっと、揺れを曲の拍に合わせ続ける。
+// 周期を BPM から決めた値へ滑らかに変えたうえで、曲の再生位置（拍の頭）と揺れの位置のずれを毎フレーム測り、
+// 再生速度をほんの少しだけ速く／遅くして、揺れの一番下（着地）が拍の頭に来るように寄せていく。
+// 触るのは playbackRate（＝周期の数値）だけ。止めると setBobPeriod() がこのループを止めて4秒周期に戻す
+function syncBobToMusic(period, rampMs){
+  const anim = bobAnimation();
+  if(!anim) return;
+  cancelAnimationFrame(bobRampRaf);
+  const from = anim.playbackRate || 1;
+  const base = BOB_BASE_SEC / period;
+  const cycleMs = BOB_BASE_SEC * 1000; // CSSアニメーション1往復ぶんの長さ（アニメーション内の時間）
+  const t0 = performance.now();
+  const step = (now) => {
+    if(!music.playing || !music.audio) return;
+    const k = Math.min(1, (now - t0) / rampMs);
+    const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+    let rate = from + (base - from) * e;
+
+    const heard = music.audio.currentTime - ((music.ctx && music.ctx.outputLatency) || 0);
+    const ct = anim.currentTime;
+    if(heard > 0 && typeof ct === "number"){
+      const target = ((heard / period) % 1 + 1) % 1;      // 拍の頭で 0（＝揺れの一番下）
+      const cur = ((ct % cycleMs) / cycleMs + 1) % 1;     // いまの揺れの位置
+      let err = target - cur; err -= Math.round(err);     // -0.5〜0.5 周ぶんのずれ
+      rate *= 1 + Math.max(-0.35, Math.min(0.35, err * 1.5 * e)); // 立ち上がりの間は控えめに補正
+    }
+    try { anim.playbackRate = rate; } catch(_){ return; }
+    bobRampRaf = requestAnimationFrame(step);
   };
   bobRampRaf = requestAnimationFrame(step);
 }
