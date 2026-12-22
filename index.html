@@ -1692,8 +1692,8 @@ function setupMusic(){
 function ensureAudio(){
   if(music.audio) return music.audio;
   const audio = new Audio();
-  audio.crossOrigin = "anonymous"; // Web Audio で音量を扱うため（Supabase Storage はCORS対応）
   audio.preload = "none";
+  audio.playsInline = true;
   audio.loop = false;
   audio.addEventListener("playing", onMusicPlaying);
   audio.addEventListener("ended", () => finishMusic());
@@ -1706,21 +1706,33 @@ function ensureAudio(){
     refreshMusic(); // URLの期限切れだっただけなら、用意し直せた時点で♪が戻る
   });
 
-  // iPhone の Safari は audio.volume を変えられないので、GainNode で音量を付ける（使えなければ volume で代用）
-  const AC = window.AudioContext || window.webkitAudioContext;
-  if(AC){
-    try {
-      music.ctx = new AC();
-      music.gain = music.ctx.createGain();
-      music.gain.gain.value = 0;
-      music.ctx.createMediaElementSource(audio).connect(music.gain).connect(music.ctx.destination);
-    } catch(e){
-      console.error(e);
-      music.ctx = null; music.gain = null;
-    }
-  }
+  // 音は <audio> から直接出す。Web Audio（AudioContext＋GainNode）を通すと、iPhone ではアプリを
+  // 裏に回した・画面を消した時点で AudioContext が止められ、音が途切れるため使わない。
+  // 音量は audio.volume で付ける（Android・PCは効く）。iPhone は volume を変えられず本体の音量のままになるが、
+  // 音源ファイル自体に2秒のフェードインが入っているので、急に大きな音で始まることはない。
+  setupMediaSession(audio);
   music.audio = audio;
   return audio;
+}
+
+// ロック画面・コントロールセンターに曲名を出し、そこからの一時停止／再開／停止を受け付ける
+function setupMediaSession(audio){
+  const ms = navigator.mediaSession;
+  if(!ms) return;
+  const set = (action, fn) => { try { ms.setActionHandler(action, fn); } catch(e){ /* 未対応の操作は無視 */ } };
+  set("play", () => { if(music.playing) audio.play().catch(() => {}); });
+  set("pause", () => { if(music.playing) audio.pause(); });
+  set("stop", () => stopMusic());
+  audio.addEventListener("play", () => { try { ms.playbackState = "playing"; } catch(e){} });
+  audio.addEventListener("pause", () => { try { ms.playbackState = "paused"; } catch(e){} });
+}
+
+function updateMediaSessionMetadata(t){
+  if(!navigator.mediaSession || !window.MediaMetadata) return;
+  try {
+    const composer = (t && t.note && t.note.composer) || "";
+    navigator.mediaSession.metadata = t ? new MediaMetadata({ title: t.title, artist: composer.replace(/（.*?）/g, ""), album: "今日の1曲" }) : null;
+  } catch(e){ /* 表示できなくても再生には影響しない */ }
 }
 
 function startMusic(){
@@ -1729,11 +1741,11 @@ function startMusic(){
   if(t.ld !== getLocalDate()){ refreshMusic(); return; } // 日付をまたいだ直後は今日の曲を用意し直す
 
   const audio = ensureAudio();
-  // タップの処理の中で同期的に resume / play しないと、iPhone では音が出ない
-  if(music.ctx && music.ctx.state !== "running") music.ctx.resume().catch(() => {});
+  // タップの処理の中で同期的に play しないと、iPhone では音が出ない
   setMusicVolume(0);
   audio.src = t.url;
   music.playing = true;
+  updateMediaSessionMetadata(t);
 
   music.titleEl.textContent = t.title;
   music.btn.classList.remove("show");
@@ -1760,32 +1772,21 @@ function onMusicPlaying(){
 }
 
 function setMusicVolume(v){
-  cancelAnimationFrame(music.volumeRaf);
-  if(music.gain && music.ctx){
-    const g = music.gain.gain, now = music.ctx.currentTime;
-    g.cancelScheduledValues(now);
-    g.setValueAtTime(v, now);
-  }else if(music.audio){
-    music.audio.volume = v;
-  }
+  clearInterval(music.volumeRaf);
+  if(music.audio) music.audio.volume = v;
 }
 
+// requestAnimationFrame ではなくタイマーで進める（すぐ裏に回しても、小さい音量のまま止まらないように）
 function fadeMusicVolume(to, sec){
-  if(music.gain && music.ctx){
-    const g = music.gain.gain, now = music.ctx.currentTime;
-    g.cancelScheduledValues(now);
-    g.setValueAtTime(0, now);
-    g.linearRampToValueAtTime(to, now + sec);
-    return;
-  }
   const audio = music.audio, t0 = performance.now();
-  cancelAnimationFrame(music.volumeRaf);
-  const step = (now) => {
-    const k = Math.min(1, (now - t0) / (sec * 1000));
+  clearInterval(music.volumeRaf);
+  const step = () => {
+    const k = Math.min(1, (performance.now() - t0) / (sec * 1000));
     audio.volume = to * k;
-    if(k < 1 && music.playing) music.volumeRaf = requestAnimationFrame(step);
+    if(k >= 1 || !music.playing) clearInterval(music.volumeRaf);
   };
-  music.volumeRaf = requestAnimationFrame(step);
+  music.volumeRaf = setInterval(step, 50);
+  step();
 }
 
 // タップで即停止
@@ -1917,7 +1918,7 @@ function syncBobToMusic(period, rampMs){
     const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
     let rate = from + (base - from) * e;
 
-    const heard = music.audio.currentTime - ((music.ctx && music.ctx.outputLatency) || 0);
+    const heard = music.audio.currentTime;
     const ct = anim.currentTime;
     if(heard > 0 && typeof ct === "number"){
       const target = ((heard / period) % 1 + 1) % 1;      // 拍の頭で 0（＝揺れの一番下）
